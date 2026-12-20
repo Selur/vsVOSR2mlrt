@@ -1,12 +1,12 @@
 """Export VOSR 2.0 as one ONNX graph per tile: RGB 0..1 in, restored RGB 0..1 out, both [1, 3, T, T].
 
 The graph holds the whole one-step restoration of one tile: VAE encoding, DINOv2 features of the tile, the DiT with
-a fixed noise tensor (seeded), and VAE decoding. With --precision bf16 the forward pass is traced under autocast, as
-vsvosr2 runs it with precision='bf16': the graph holds the casts, and TensorRT 10+ builds strongly typed networks, so
-these types decide the precision of every layer.
+a fixed noise tensor (seeded), and VAE decoding. With --precision fp16 (default) or bf16 the forward pass is traced under
+autocast: the graph holds the casts (TensorRT 10+ builds strongly typed networks, so these types decide the precision of
+every layer). bf16 is for TensorRT; ONNX Runtime refuses bfloat16 Einsum, fp16 and fp32 graphs run there too.
 The input must already be at the output size (bicubic upscaled for 2x/3x/4x).
 
-    python vosr2_onnx/export.py --models <vsvosr2 model folder> --out vosr2_512.onnx [--tile 512] [--seed 42] [--precision fp32]
+    python vosr2_onnx/export.py --models <vsvosr2 model folder> --out vosr2_512.onnx [--tile 512] [--seed 42] [--precision bf16|fp16|fp32]
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tile", type=int, default=512)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp16")
     ap.add_argument("--opset", type=int, default=22)
     a = ap.parse_args()
     if a.tile % 16:
@@ -89,7 +89,8 @@ def main() -> int:
     print(f"loaded in {time.time() - t0:.0f}s", file=sys.stderr)
     dummy = torch.rand(1, 3, a.tile, a.tile)
     t0 = time.time()
-    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=a.precision == "bf16"):
+    low = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(a.precision)
+    with torch.no_grad(), torch.autocast("cpu", dtype=low or torch.bfloat16, enabled=low is not None):
         prog = torch.onnx.export(net, (dummy,), input_names=["input"], output_names=["output"], opset_version=a.opset,
                                  dynamo=True, external_data=True, optimize=True)
     print(f"exported in {time.time() - t0:.0f}s", file=sys.stderr)
@@ -97,8 +98,8 @@ def main() -> int:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     prog.save(out, external_data=True)
     fix_graph(out)
-    if a.precision == "bf16":
-        print(f"bf16 weights: {store_bf16(out) / 2**30:.2f} GiB saved", file=sys.stderr)
+    if low is not None:
+        print(f"{a.precision} weights: {store_low(out, low) / 2**30:.2f} GiB saved", file=sys.stderr)
     print(out)
     return 0
 
@@ -124,11 +125,11 @@ def fix_graph(path: str) -> None:
     onnx.save(model, path)
 
 
-def store_bf16(path: str) -> int:
-    """Store weights as bfloat16 when every use of them is a Cast to bfloat16, and drop those casts.
+def store_low(path: str, dtype: torch.dtype) -> int:
+    """Store weights as bfloat16 or float16 when every use of them is a Cast to that type, and drop those casts.
 
     Autocast leaves the weights in float32 and casts them in the graph; the cast rounds to nearest even like torch, so
-    storing the rounded values gives TensorRT the same weights and halves the external data. Returns the bytes saved.
+    storing the rounded values gives the runtime the same weights and halves the external data. Returns the bytes saved.
     """
     import onnx
     from onnx import numpy_helper
@@ -140,18 +141,19 @@ def store_bf16(path: str) -> int:
         for name in node.input:
             consumers.setdefault(name, []).append(node)
     outputs = {o.name for o in graph.output}
+    target = {torch.bfloat16: onnx.TensorProto.BFLOAT16, torch.float16: onnx.TensorProto.FLOAT16}[dtype]
     rename, drop, saved = {}, set(), 0
     for init in graph.initializer:
         if init.data_type != onnx.TensorProto.FLOAT or init.name in outputs:
             continue
         users = consumers.get(init.name, [])
-        if not users or not all(n.op_type == "Cast" and onnx.helper.get_attribute_value(n.attribute[0]) == onnx.TensorProto.BFLOAT16
+        if not users or not all(n.op_type == "Cast" and onnx.helper.get_attribute_value(n.attribute[0]) == target
                                 for n in users):
             continue
-        values = torch.from_numpy(numpy_helper.to_array(init).copy()).to(torch.bfloat16)
+        values = torch.from_numpy(numpy_helper.to_array(init).copy()).to(dtype)
         saved += values.numel() * 2
         init.CopyFrom(numpy_helper.from_array(values.view(torch.int16).numpy(), init.name))
-        init.data_type = onnx.TensorProto.BFLOAT16
+        init.data_type = target
         for n in users:
             rename[n.output[0]] = init.name
             drop.add(id(n))

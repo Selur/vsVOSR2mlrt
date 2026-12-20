@@ -1,6 +1,6 @@
 """Compare the exported tile graph with the same computation in torch on one tile.
 
-    python vosr2_onnx/verify.py <graph.onnx> --models <vsvosr2 model folder> --image <png> [--tile 512] [--precision bf16] [--provider cpu|cuda]
+    python vosr2_onnx/verify.py <graph.onnx> --models <vsvosr2 model folder> --image <png> [--tile 512] [--precision fp16|bf16|fp32] [--provider cpu|cuda]
 
 The image is cropped (top left) to the tile size of the graph; the PSNR of ONNX Runtime against torch is printed.
 """
@@ -25,7 +25,7 @@ def main() -> int:
     ap.add_argument("--image", required=True)
     ap.add_argument("--tile", type=int, default=512, help="tile size the graph was exported for")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp16")
     ap.add_argument("--provider", choices=("cpu", "cuda"), default="cpu")
     a = ap.parse_args()
     import cv2
@@ -40,7 +40,7 @@ def main() -> int:
     got = sess.run(None, {"input": x})[0]
     net = TileNet(load_vsvosr2(), a.models, t, a.seed)
     net.dit.forward = net.dit.forward_flexible
-    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=a.precision == "bf16"):
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16 if a.precision == "fp16" else torch.bfloat16, enabled=a.precision != "fp32"):
         ref = net(torch.from_numpy(x)).float().numpy()
     mse = float(((got - ref) ** 2).mean())
     print(f"PSNR onnxruntime vs torch: {10 * np.log10(1 / max(mse, 1e-20)):.2f} dB, max diff {np.abs(got - ref).max():.5f}")
